@@ -1,0 +1,14 @@
+diff --git a/bindings/torch/setup.py b/bindings/torch/setup.py
+index 6fe9694..99c4b8d 100644
+--- a/bindings/torch/setup.py
++++ b/bindings/torch/setup.py
+@@ -128,7 +128,8 @@ if os.name == "posix":
+ 		"-Xcompiler=-fno-strict-aliasing",
+ 	]
+ elif os.name == "nt":
+-	base_cflags = [f"/std:c++{cpp_standard}"]
++	base_cflags = ["/std:c++20", "/bigobj"]  # torch headers need C++20; the .cu files stay on C++17
++	base_nvcc_flags += ["-Xcompiler=/bigobj"]
+ 
+ 
+ # Some containers set this to contain old architectures that won't compile. We only need the one installed in the machine.

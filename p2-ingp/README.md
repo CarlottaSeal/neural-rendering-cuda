@@ -18,6 +18,7 @@ a pure-PyTorch reference and against gradcheck before it is optimized.
 | `tests/test_mlp_train.py` | fused training MLP vs autograd (both against fp64), TF32 version vs an fp64 TF32 emulation, timing |
 | `csrc/composite.cu` | per-ray sample ranges, transmittance pruning and compositing fwd/bwd, one thread per ray |
 | `tests/test_composite.py` | fused prune vs the reference (same cut on every ray), compositing vs fp64 autograd, timing |
+| `tests/bench_tcnn.py` | GPU kernel time against tiny-cuda-nn for the hash grid and the MLPs (torch.profiler sums) |
 | `csrc/bindings.cpp` | pybind module for the kernels |
 | `tests/test_march.py` | CUDA march vs reference (bitwise), plus timing |
 | `tests/test_mlp.py` | fused density MLP vs the density net: sigma error, prune decisions, timing |
@@ -279,6 +280,32 @@ Lego 30k: 35.13 dB in 203 s (147.8 it/s), against 35.13 dB in 256 s without it (
 largest kernels are now `mlp_bwd` (0.95 ms), the prune-pass hash forward (0.93 ms), `hash_bwd` (0.75 ms),
 `mlp_wgrad` (0.64 ms), fused Adam (0.61 ms) and `mlp_fwd` (0.56 ms).
 
+**Comparison with tiny-cuda-nn** (`tests/bench_tcnn.py`, tcnn 2.0 at 3daa6e5 through its torch binding). Same
+configuration: hash grid with 16 levels, F = 2, T = 2^19, base resolution 16, finest 2048; FullyFusedMLP with
+64 neurons for the density net (32 → 64 → 16) and the color net (31 → 64 → 64 → 3). tcnn runs in its default
+precision: fp16 activations, encoding output and network weights. The times are summed GPU kernel durations from
+torch.profiler, so neither side's launch overhead counts.
+
+| kernel ms | ours | tcnn |
+|---|---|---|
+| hash fwd, random 262k | 0.427 | 0.530 |
+| hash fwd+bwd, random 262k | 2.424 | 2.031 |
+| hash fwd, Lego 1.12 M | 0.885 | 1.185 |
+| hash fwd+bwd, Lego 1.12 M | 4.609 | 7.731 |
+| MLPs no-grad fwd, 262k | 0.523 | 0.289 |
+| MLPs fwd+bwd, 262k | 2.243 | 1.821 |
+
+- Every row is within 0.6–1.8× of tcnn, inside the 2–3× target. Where ours is faster, part of the gap is the
+  binding, not tcnn's kernels. tcnn computes in its own layout, and to hand torch a row-major [N, 32] tensor it runs
+  `transpose_encoded_position` (0.34 ms on Lego) after the forward and `transpose_gradients` (1.45 ms) before
+  the backward.
+- Kernel against kernel, on the Lego points: tcnn's `kernel_grid` forward takes 0.80 ms against 0.94 ms for
+  hash v1. Its `kernel_grid_backward` takes 4.25 ms against 3.38 ms for v1.
+- The MLP's tcnn ops cover the two networks only. Ours also include SH, exp and sigmoid. tcnn's fused forward and
+  backward kernels take 0.45 ms (0.17 + 0.28), against 1.51 ms for `mlp_fwd` + `mlp_bwd`. Its weight gradients
+  are cutlass GEMMs at 0.77 ms, against 0.64 ms for `mlp_wgrad`. The fwd/bwd pair is the one large gap. tcnn
+  keeps the activations in fp16 and does the math on fp16 tensor cores, which is what item 1 below would add.
+
 ## History
 
 - The first 30k run ran out of memory at iteration ~2500. `march` materialised [rays × 1024] candidates,
@@ -292,4 +319,3 @@ largest kernels are now `mlp_bwd` (0.95 ms), the prune-pass hash forward (0.93 m
    measured here). The backward
    needs a loss scale, or bf16, for gradients that are below fp16's range.
 2. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written.
-3. Comparison with tiny-cuda-nn.

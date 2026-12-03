@@ -28,8 +28,9 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   traffic, then WMMA and compositing kernels. TF32 WMMA version done: the MLP is 12 % faster (fwd+bwd 2.20 → 1.93 ms) but
   the step is not (bandwidth-bound, and the GeForce TF32 rate is about the fp32 rate), 35.10 dB; fp32 stays the default.
   Fused prune and compositing fwd/bwd (one thread per ray; removed about 1 ms of launch-bound idle GPU time per step):
-  35.13 dB in 203 s (147.8 it/s). Next: fp16 storage/math for the MLP, fusing the hash forward into the prune pass,
-  tiny-cuda-nn comparison
+  35.13 dB in 203 s (147.8 it/s). tiny-cuda-nn comparison (GPU kernel time): hash grid and MLPs within 0.6–1.8× of
+  tcnn; the one large gap is the MLP fwd/bwd kernels (1.51 ms vs tcnn's fp16 0.45 ms). Next: fp16 storage/math for
+  the MLP, fusing the hash forward into the prune pass
 - Multi-resolution hash encoding, forward and backward (backward uses atomicAdd)
 - Fused MLP with Tensor Core WMMA, 64-wide layers
 - Volume rendering, forward and backward

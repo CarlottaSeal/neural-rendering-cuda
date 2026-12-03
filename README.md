@@ -22,7 +22,15 @@ git -C third_party/gaussian-splatting checkout 54c035f
 git -C third_party/gaussian-splatting apply ../../patches/gaussian-splatting-train.patch
 scripts\build_3dgs_ext.bat
 # data: https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip -> data/
+# optional, for p2-ingp/tests/bench_tcnn.py:
+git clone --recursive https://github.com/NVlabs/tiny-cuda-nn.git third_party/tiny-cuda-nn
+git -C third_party/tiny-cuda-nn checkout 3daa6e5
+git -C third_party/tiny-cuda-nn apply ../../patches/tiny-cuda-nn-setup.patch
+# then, in a VS x64 prompt with TCNN_CUDA_ARCHITECTURES=120 and CL=/Zc:preprocessor:
+uv pip install --python .venv\Scripts\python.exe --no-build-isolation third_party\tiny-cuda-nn\bindings\torch
 ```
 
 `third_party/`, `data/`, `outputs/` and `.venv/` are not tracked. The one local change to upstream
-`train.py` is kept in [`patches/`](patches/): it lets the separate-SH build skip `torch.cat`.
+`train.py` is kept in [`patches/`](patches/): it lets the separate-SH build skip `torch.cat`. The tiny-cuda-nn
+patch compiles the torch binding's C++ with C++20 (torch 2.14's headers need it) and `/bigobj`; its `.cu` files
+stay on C++17, which they need.
