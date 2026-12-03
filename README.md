@@ -5,7 +5,7 @@ GPU kernel engineering for neural rendering, done as three projects. See [DEVPLA
 | Project | Directory | Status |
 |---|---|---|
 | 1. 3D Gaussian Splatting: study and optimize the official CUDA rasterizer | [`p1-3dgs/`](p1-3dgs/README.md) | baseline reproduced; 4 profile-driven optimizations: 1.72× end-to-end training on T&T train with the first 3 (3 seeds), test PSNR within 0.03 dB; heaviest-first tile order adds another 7%; with all 4, truck / playroom / drjohnson train 1.60× / 2.19× / 1.99× faster (1 seed), test PSNR within 0.07 dB |
-| 2. Instant-NGP from scratch: hash encoding, fused WMMA MLP, volume rendering | [`p2-ingp/`](p2-ingp/README.md) | CUDA hash encoding (v1), ray marching (bitwise equal to the PyTorch reference), fused training MLP and fused volume rendering: Lego 35.13 dB at 30k iterations in 203 s, 21.6× the reference per step |
+| 2. Instant-NGP from scratch: hash encoding, fused WMMA MLP, volume rendering | [`p2-ingp/`](p2-ingp/README.md) | CUDA hash encoding (v1), ray marching (bitwise equal to the PyTorch reference), fused training MLP and fused volume rendering: Lego 35.13 dB at 30k iterations in 203 s, 21.6× the reference per step; with the fp16 MLP, 35.03 dB in 174 s (25.1×); kernels within 0.6–1.8× of tiny-cuda-nn |
 | 3. Differentiable soft rasterizer for mesh fitting | `p3-diffrast/` | not started |
 
 ## Environment

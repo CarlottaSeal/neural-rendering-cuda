@@ -14,8 +14,8 @@ a pure-PyTorch reference and against gradcheck before it is optimized.
 | `csrc/hash_encoding.cu` | CUDA hash encoding. v0: one thread per (point, level), level-major grid, scalar `atomicAdd`. v1 (default): level-fastest threads, paired x-corner loads, vector atomics |
 | `csrc/march.cu` | CUDA ray marching v0: one thread per ray, count → scan → write packed samples; same rounding as the reference |
 | `csrc/mlp.cu` | fused no-grad density MLP for the prune pass and the occupancy update: sigma only, weights in `__constant__` memory |
-| `csrc/mlp_train.cu` | fused training MLP (density + color, fwd/bwd/weight grads): fp32 SIMT (default) and TF32 WMMA |
-| `tests/test_mlp_train.py` | fused training MLP vs autograd (both against fp64), TF32 version vs an fp64 TF32 emulation, timing |
+| `csrc/mlp_train.cu` | fused training MLP (density + color, fwd/bwd/weight grads): fp32 SIMT (default), TF32 WMMA, fp16 WMMA |
+| `tests/test_mlp_train.py` | fused training MLP vs autograd (both against fp64), TF32 and fp16 versions vs fp64 emulations of their rounding, timing |
 | `csrc/composite.cu` | per-ray sample ranges, transmittance pruning and compositing fwd/bwd, one thread per ray |
 | `tests/test_composite.py` | fused prune vs the reference (same cut on every ray), compositing vs fp64 autograd, timing |
 | `tests/bench_tcnn.py` | GPU kernel time against tiny-cuda-nn for the hash grid and the MLPs (torch.profiler sums) |
@@ -304,7 +304,60 @@ torch.profiler, so neither side's launch overhead counts.
 - The MLP's tcnn ops cover the two networks only. Ours also include SH, exp and sigmoid. tcnn's fused forward and
   backward kernels take 0.45 ms (0.17 + 0.28), against 1.51 ms for `mlp_fwd` + `mlp_bwd`. Its weight gradients
   are cutlass GEMMs at 0.77 ms, against 0.64 ms for `mlp_wgrad`. The fwd/bwd pair is the one large gap. tcnn
-  keeps the activations in fp16 and does the math on fp16 tensor cores, which is what item 1 below would add.
+  keeps the activations in fp16 and does the math on fp16 tensor cores, which is what the fp16 version below adds.
+
+**fp16 tensor cores (`--mlp_version 2`).** The tiling is the TF32 version's: one warp per 16-point tile, persistent
+blocks, weights in shared memory. What changes:
+
+- The MMAs are m16n16k16 with fp16 operands and fp32 accumulation. The weights sit in shared memory as fp16.
+- Each layer's fp32 result goes to a per-warp fp32 tile. The lanes apply ReLU and round it to fp16 once, writing both
+  the next layer's operand tile and the saved copy. So the saved activations are exactly the values the next MMA
+  used, and the act tensor is fp16: 448 instead of 960 bytes per point.
+- `hd` is no longer saved. The backward needs it only for TruncExp, and exp(min(hd0, 15)) = min(sigma, e^15), so
+  it reads `sigma` instead.
+- The gradients are below fp16's range: d rgb is about 1e-7 to 1e-9 after the mean over the batch and the
+  compositing weights. A global loss scale has to be chosen ahead of time and needs an overflow check. Here,
+  every gradient tile (16 points × one layer) is scaled by its own power of two, which puts the tile's max in
+  [2^11, 2^12) before rounding. A warp max-reduction finds the max, so there is no host sync and no retry. The
+  exponent per tile and layer is saved (5 ints per 16 points). `mlp_wgrad` reads the fp16 G and X and undoes the
+  scale while it stages them, and d(enc) is unscaled before it is written in fp32. Scaling by a power of two is
+  exact, so the only error is the 11-bit rounding.
+
+`tests/test_mlp_train.py` checks it the same way as the TF32 version. An fp64 emulation rounds to fp16 where the
+kernels do, and keeps 11 significant bits for the gradients. On 262k Lego points the kernels match the emulation
+to 9e-6–4e-5 (3.7e-4 for dWc1, the ReLU-flip case). Against plain fp64 the error is the same as TF32's,
+2.5e-4 for rgb to 2e-2 for dWc1, since both keep 10 mantissa bits. On 16,005 points (a partial last tile) they
+match the emulation to 5e-6–2.4e-4.
+
+The old test drew different Lego points on every run: `lego_points` jitters the occupancy grid before it seeds
+the RNG. dWc1 hangs on ReLU decisions near 0 and dWd2 on exp(hd0) of the densest points, so their emulation
+errors moved between runs. TF32 dWc1 was seen anywhere from 6e-4 to 1.6e-3, which sometimes broke the 1e-3
+bound. The test now seeds first. It requires each version to sit at least 5× closer to its emulation than to
+fp64; the worst case is 8× (TF32 dWc3).
+
+| 262k points | torch | fp32 SIMT | TF32 WMMA | fp16 WMMA |
+|---|---|---|---|---|
+| no-grad forward | 1.76 ms | 0.45 ms | 0.32 ms | 0.11 ms |
+| fwd + bwd (incl. `mlp_wgrad`) | 4.89 ms | 2.19 ms | 1.94 ms | 1.28 ms |
+
+In the training step (nsys), `mlp_fwd` goes from 0.56 to 0.23 ms, `mlp_bwd` from 0.95 to 0.49 ms and `mlp_wgrad`
+from 0.64 to 0.50 ms. The fwd/bwd pair is now 0.72 ms, against tcnn's 0.45 ms. GPU kernel time per step drops
+from 6.27 to 5.33 ms.
+
+| step (all fused kernels, fused Adam) | wall ms/step | it/s | peak memory (profile) |
+|---|---|---|---|
+| fp32 SIMT MLP | 6.90 | 144.9 | 1088 MiB |
+| fp16 WMMA MLP | 5.92 | 168.8 | 856 MiB |
+
+| Lego 30k | seed 0 | seed 1 |
+|---|---|---|
+| fp32 SIMT | 35.13 dB, 203 s | 35.08 dB, 206 s |
+| fp16 WMMA | 35.03 dB, 174 s | 35.01 dB, 176 s |
+
+fp16 costs 0.07–0.10 dB on both seeds, so the drop is real, not seed noise. It is inside the 0.1 dB budget used
+for P1, and fp32 stays the default. Candidates for where the bits go: the encoding is rounded to fp16 as the
+MLP input (the hash table starts at ±1e-4, near fp16's smallest normal), and the 15 density features are rounded
+on their way into the color net. Neither was isolated.
 
 ## History
 
@@ -314,8 +367,5 @@ torch.profiler, so neither side's launch overhead counts.
 
 ## Next
 
-1. FP16 for the MLP, as tiny-cuda-nn does: fp16 storage for the saved activations halves the traffic that bounds
-   all three kernels. GeForce parts are specified at twice the TF32 rate for fp16 with fp32 accumulation (not
-   measured here). The backward
-   needs a loss scale, or bf16, for gradients that are below fp16's range.
-2. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written.
+1. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written.
+2. Find where the fp16 MLP loses its 0.1 dB: keep the encoding input or the density features in fp32 and retrain.

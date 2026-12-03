@@ -29,8 +29,10 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   the step is not (bandwidth-bound, and the GeForce TF32 rate is about the fp32 rate), 35.10 dB; fp32 stays the default.
   Fused prune and compositing fwd/bwd (one thread per ray; removed about 1 ms of launch-bound idle GPU time per step):
   35.13 dB in 203 s (147.8 it/s). tiny-cuda-nn comparison (GPU kernel time): hash grid and MLPs within 0.6–1.8× of
-  tcnn; the one large gap is the MLP fwd/bwd kernels (1.51 ms vs tcnn's fp16 0.45 ms). Next: fp16 storage/math for
-  the MLP, fusing the hash forward into the prune pass
+  tcnn; the one large gap is the MLP fwd/bwd kernels (1.51 ms vs tcnn's fp16 0.45 ms). fp16 WMMA MLP with per-tile
+  power-of-two gradient scaling (`--mlp_version 2`): fwd/bwd 1.51 → 0.72 ms, step 6.90 → 5.92 ms, Lego 35.03 / 35.01 dB
+  in 174 / 176 s (seeds 0/1), 0.07–0.10 dB under fp32 on both seeds; fp32 stays the default. Next: fusing the hash
+  forward into the prune pass
 - Multi-resolution hash encoding, forward and backward (backward uses atomicAdd)
 - Fused MLP with Tensor Core WMMA, 64-wide layers
 - Volume rendering, forward and backward

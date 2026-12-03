@@ -44,20 +44,20 @@ class FusedMLPFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, enc, dirs, version, *ws):
-        """version 0: fp32 SIMT, 1: TF32 tensor cores"""
+        """version 0: fp32 SIMT, 1: TF32 tensor cores, 2: fp16 tensor cores with fp16 saved activations"""
         enc, dirs = enc.contiguous(), dirs.contiguous()
         ws = [w.contiguous() for w in ws]
         sigma, rgb, act = ext().mlp_fwd(enc, dirs, ws, any(ctx.needs_input_grad), version)
-        ctx.save_for_backward(enc, act, rgb, *ws)
+        ctx.save_for_backward(enc, act, sigma, rgb, *ws)
         ctx.version = version
         return sigma, rgb
 
     @staticmethod
     def backward(ctx, g_sigma, g_rgb):
-        enc, act, rgb, *ws = ctx.saved_tensors
-        g_sigma = torch.zeros_like(rgb[:, 0]) if g_sigma is None else g_sigma.contiguous()
+        enc, act, sigma, rgb, *ws = ctx.saved_tensors
+        g_sigma = torch.zeros_like(sigma) if g_sigma is None else g_sigma.contiguous()
         g_rgb = torch.zeros_like(rgb) if g_rgb is None else g_rgb.contiguous()
-        g_enc, *dws = ext().mlp_bwd(enc, act, rgb, g_sigma, g_rgb, ws, ctx.version)
+        g_enc, *dws = ext().mlp_bwd(enc, act, sigma, rgb, g_sigma, g_rgb, ws, ctx.version)
         return (g_enc, None, None, *dws)
 
 

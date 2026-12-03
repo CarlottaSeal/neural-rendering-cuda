@@ -37,7 +37,7 @@ class NGPField(nn.Module):
         self.color_net = mlp(15 + 16, width, 2, 3)
         self.fused_mlp = False  # csrc/mlp.cu for no-grad sigma queries (prune pass, occupancy update)
         self.fused_train_mlp = False  # csrc/mlp_train.cu for the full field, forward and backward
-        self.mlp_version = 0  # 0: fp32 SIMT, 1: TF32 WMMA (no end-to-end gain on this GPU)
+        self.mlp_version = 0  # 0: fp32 SIMT, 1: TF32 WMMA (no end-to-end gain on this GPU), 2: fp16 WMMA
 
     def normalize(self, x):
         lo, hi = self.aabb[:3], self.aabb[3:]

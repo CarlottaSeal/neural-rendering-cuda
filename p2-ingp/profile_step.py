@@ -103,7 +103,7 @@ def main():
     ap.add_argument("--fused_mlp", action="store_true", help="csrc/mlp.cu for the no-grad sigma queries")
     ap.add_argument("--fused_adam", action="store_true", help="torch.optim.Adam(fused=True)")
     ap.add_argument("--fused_train_mlp", action="store_true", help="csrc/mlp_train.cu for the field forward and backward")
-    ap.add_argument("--mlp_version", type=int, default=0, help="fused training MLP: 0 fp32 SIMT, 1 TF32 WMMA")
+    ap.add_argument("--mlp_version", type=int, default=0, help="fused training MLP: 0 fp32 SIMT, 1 TF32 WMMA, 2 fp16 WMMA")
     ap.add_argument("--fused_composite", action="store_true", help="csrc/composite.cu for the prune pass and compositing")
     ap.add_argument("--target_samples", type=int, default=1 << 18)
     ap.add_argument("--grid_every", type=int, default=16)

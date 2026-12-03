@@ -7,8 +7,8 @@ std::vector<torch::Tensor> march_rays(torch::Tensor o, torch::Tensor d, torch::T
 torch::Tensor density_mlp_fwd(torch::Tensor enc, torch::Tensor w1, torch::Tensor w2);
 std::vector<torch::Tensor> mlp_fwd(torch::Tensor enc, torch::Tensor dirs, std::vector<torch::Tensor> ws, bool save,
                                    int64_t version);
-std::vector<torch::Tensor> mlp_bwd(torch::Tensor enc, torch::Tensor act, torch::Tensor rgb, torch::Tensor g_sigma,
-                                   torch::Tensor g_rgb, std::vector<torch::Tensor> ws, int64_t version);
+std::vector<torch::Tensor> mlp_bwd(torch::Tensor enc, torch::Tensor act, torch::Tensor sigma, torch::Tensor rgb,
+                                   torch::Tensor g_sigma, torch::Tensor g_rgb, std::vector<torch::Tensor> ws, int64_t version);
 torch::Tensor ray_ranges(torch::Tensor ray, int64_t R);
 std::vector<torch::Tensor> prune_samples(torch::Tensor sigma, torch::Tensor ray, torch::Tensor t, torch::Tensor rng,
                                          double dt, double thresh);
