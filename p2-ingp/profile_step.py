@@ -19,11 +19,11 @@ import time
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ingp.cuda_ext import FusedMLPFn  # noqa: E402
+from ingp.cuda_ext import CompositeFn, FusedMLPFn  # noqa: E402
 from ingp.data import BlenderScene  # noqa: E402
 from ingp.encoding import sh_encoding_deg4  # noqa: E402
 from ingp.model import NGPField, TruncExp  # noqa: E402
-from ingp.render import OccupancyGrid, composite, march, transmittance  # noqa: E402
+from ingp.render import OccupancyGrid, composite, march, prune  # noqa: E402
 
 PHASES = ["grid_update", "sample", "march", "prune", "encoding", "density_mlp", "color_mlp", "composite", "backward", "optim"]
 
@@ -53,7 +53,7 @@ class Phases:
             torch.cuda.nvtx.range_pop()
 
 
-def step(field, grid, scene, opt, n_rays, dt, ph, do_grid, march_backend, t_thresh=1e-4):
+def step(field, grid, scene, opt, n_rays, dt, ph, do_grid, march_backend, fused_composite, t_thresh=1e-4):
     """One training step, same math as train_ref.py + render.render_rays, with the field forward split up."""
     if do_grid:
         with ph("grid_update"):
@@ -66,11 +66,7 @@ def step(field, grid, scene, opt, n_rays, dt, ph, do_grid, march_backend, t_thre
         ray_idx, t = march(o, d, field.aabb, grid, dt, jitter=True, backend=march_backend)
         n_marched = ray_idx.numel()
     with ph("prune"):
-        with torch.no_grad():
-            pts = o[ray_idx] + t[:, None] * d[ray_idx]
-            T, _ = transmittance(field.density(pts), dt, ray_idx, n_rays)
-            keep = T > t_thresh
-        ray_idx, t = ray_idx[keep], t[keep]
+        ray_idx, t, rng = prune(field, o, d, ray_idx, t, dt, n_rays, t_thresh, fused_composite)
         pts = o[ray_idx] + t[:, None] * d[ray_idx]
     with ph("encoding"):
         enc = field.encoding(field.normalize(pts))
@@ -84,7 +80,10 @@ def step(field, grid, scene, opt, n_rays, dt, ph, do_grid, march_backend, t_thre
         with ph("color_mlp"):
             rgb = torch.sigmoid(field.color_net(torch.cat([h[:, 1:], sh_encoding_deg4(d[ray_idx])], -1)))
     with ph("composite"):
-        color, acc = composite(sigma, rgb, dt, ray_idx, n_rays)
+        if fused_composite:
+            color, acc = CompositeFn.apply(sigma, rgb, rng, dt)
+        else:
+            color, acc = composite(sigma, rgb, dt, ray_idx, n_rays)
         color = color + (1.0 - acc[:, None]) * bg
         loss = torch.nn.functional.mse_loss(color, gt)
     with ph("backward"):
@@ -105,6 +104,7 @@ def main():
     ap.add_argument("--fused_adam", action="store_true", help="torch.optim.Adam(fused=True)")
     ap.add_argument("--fused_train_mlp", action="store_true", help="csrc/mlp_train.cu for the field forward and backward")
     ap.add_argument("--mlp_version", type=int, default=0, help="fused training MLP: 0 fp32 SIMT, 1 TF32 WMMA")
+    ap.add_argument("--fused_composite", action="store_true", help="csrc/composite.cu for the prune pass and compositing")
     ap.add_argument("--target_samples", type=int, default=1 << 18)
     ap.add_argument("--grid_every", type=int, default=16)
     ap.add_argument("--adapt_steps", type=int, default=60)
@@ -143,7 +143,7 @@ def main():
             it += 1
             if mode == "nvtx":
                 torch.cuda.nvtx.range_push(f"step/{i}")
-            m, s = step(field, grid, scene, opt, n_rays, dt, ph, it % args.grid_every == 0, args.march)
+            m, s = step(field, grid, scene, opt, n_rays, dt, ph, it % args.grid_every == 0, args.march, args.fused_composite)
             if mode == "nvtx":
                 torch.cuda.nvtx.range_pop()
             marched, samples = marched + m, samples + s
@@ -153,7 +153,7 @@ def main():
 
     run(args.adapt_steps, None)
     it = 0  # so each measured run sees the same grid-update phase
-    res = {"backend": args.backend, "march": args.march, "fused_mlp": args.fused_mlp, "fused_adam": args.fused_adam, "fused_train_mlp": args.fused_train_mlp, "mlp_version": args.mlp_version, "steps": args.steps, "rays": n_rays, "occupancy": grid.occupancy}
+    res = {"backend": args.backend, "march": args.march, "fused_mlp": args.fused_mlp, "fused_adam": args.fused_adam, "fused_train_mlp": args.fused_train_mlp, "mlp_version": args.mlp_version, "fused_composite": args.fused_composite, "steps": args.steps, "rays": n_rays, "occupancy": grid.occupancy}
     if not args.nvtx_only:
         torch.cuda.synchronize()
         t0 = time.perf_counter()

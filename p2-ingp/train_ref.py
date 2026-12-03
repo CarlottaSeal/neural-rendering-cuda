@@ -22,14 +22,14 @@ def psnr(mse):
 
 
 @torch.no_grad()
-def evaluate(field, grid, scene, dt, stride=1, chunk=1 << 14, save_dir=None, march_backend="torch"):
+def evaluate(field, grid, scene, dt, stride=1, chunk=1 << 14, save_dir=None, march_backend="torch", fused_composite=False):
     field.eval()
     white = torch.ones(3, device=scene.device)
     psnrs = []
     for i in range(0, scene.n, stride):
         o, d, rgba = scene.image_rays(i)
         gt = rgba[:, :3] * rgba[:, 3:] + (1 - rgba[:, 3:])
-        out = torch.cat([render_rays(field, grid, oc, dc, dt, white, march_backend=march_backend)[0] for oc, dc in zip(o.split(chunk), d.split(chunk))])
+        out = torch.cat([render_rays(field, grid, oc, dc, dt, white, march_backend=march_backend, fused_composite=fused_composite)[0] for oc, dc in zip(o.split(chunk), d.split(chunk))])
         psnrs.append(psnr(((out.clamp(0, 1) - gt) ** 2).mean().item()))
         if save_dir is not None and i == 0:
             import cv2
@@ -59,6 +59,7 @@ def main():
     ap.add_argument("--fused_adam", action="store_true", help="torch.optim.Adam(fused=True)")
     ap.add_argument("--fused_train_mlp", action="store_true", help="csrc/mlp_train.cu for the field forward and backward")
     ap.add_argument("--mlp_version", type=int, default=0, help="fused training MLP: 0 fp32 SIMT, 1 TF32 WMMA")
+    ap.add_argument("--fused_composite", action="store_true", help="csrc/composite.cu for the prune pass and compositing")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -95,7 +96,7 @@ def main():
         o, d, rgba = train.sample_batch(n_rays)
         bg = torch.rand(n_rays, 3, device=dev)  # random background so the model cannot paint it into the volume
         gt = rgba[:, :3] * rgba[:, 3:] + bg * (1 - rgba[:, 3:])
-        color, _, stats = render_rays(field, grid, o, d, dt, bg, jitter=True, march_backend=args.march)
+        color, _, stats = render_rays(field, grid, o, d, dt, bg, jitter=True, march_backend=args.march, fused_composite=args.fused_composite)
         loss = torch.nn.functional.mse_loss(color, gt)
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -113,7 +114,7 @@ def main():
         if args.eval_every and it % args.eval_every == 0:
             torch.cuda.synchronize()
             t_train += time.perf_counter() - t0
-            p, _ = evaluate(field, grid, test, dt, stride=20, march_backend=args.march)
+            p, _ = evaluate(field, grid, test, dt, stride=20, march_backend=args.march, fused_composite=args.fused_composite)
             print(json.dumps({"iter": it, "quick_test_psnr": p}), flush=True)
             torch.cuda.synchronize()
             t0 = time.perf_counter()
@@ -122,7 +123,7 @@ def main():
     peak = torch.cuda.max_memory_allocated() / 2 ** 20
 
     t1 = time.perf_counter()
-    p, ps = evaluate(field, grid, test, dt, stride=args.test_stride, save_dir=args.out, march_backend=args.march)
+    p, ps = evaluate(field, grid, test, dt, stride=args.test_stride, save_dir=args.out, march_backend=args.march, fused_composite=args.fused_composite)
     t_eval = time.perf_counter() - t1
     res = {"iters": args.iters, "train_s": t_train, "it_per_s": args.iters / t_train, "test_psnr": p,
            "n_test": len(ps), "eval_s": t_eval, "peak_mem_mib": peak, "args": vars(args), "log": log}

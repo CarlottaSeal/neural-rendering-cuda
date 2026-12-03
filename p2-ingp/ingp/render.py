@@ -110,23 +110,37 @@ def composite(sigma, rgb, dt, ray_idx, n_rays):
     return color, acc
 
 
-def render_rays(field, grid, o, d, dt, bg, jitter=False, t_thresh=1e-4, march_backend="torch"):
+def prune(field, o, d, ray_idx, t, dt, n_rays, t_thresh, fused):
+    """Drop samples whose transmittance is already below t_thresh. fused: csrc/composite.cu, which also returns
+    each ray's [begin, end) range for CompositeFn; otherwise rng is None."""
+    with torch.no_grad():
+        pts = o[ray_idx] + t[:, None] * d[ray_idx]
+        sigma = field.density(pts)
+        if fused:
+            from .cuda_ext import ext
+            return ext().prune_samples(sigma, ray_idx, t, ext().ray_ranges(ray_idx, n_rays), dt, t_thresh)
+        T, _ = transmittance(sigma, dt, ray_idx, n_rays)
+        keep = T > t_thresh
+    return ray_idx[keep], t[keep], None
+
+
+def render_rays(field, grid, o, d, dt, bg, jitter=False, t_thresh=1e-4, march_backend="torch", fused_composite=False):
     """Two passes: (1) density only, no grad, to find samples after T < t_thresh; (2) full field on the rest."""
     n_rays = o.shape[0]
     ray_idx, t = march(o, d, field.aabb, grid, dt, jitter, backend=march_backend)
     n_marched = ray_idx.numel()
     if n_marched:
-        with torch.no_grad():
-            pts = o[ray_idx] + t[:, None] * d[ray_idx]
-            T, _ = transmittance(field.density(pts), dt, ray_idx, n_rays)
-            keep = T > t_thresh
-        ray_idx, t = ray_idx[keep], t[keep]
+        ray_idx, t, rng = prune(field, o, d, ray_idx, t, dt, n_rays, t_thresh, fused_composite)
     if ray_idx.numel() == 0:
         color = torch.zeros(n_rays, 3, device=o.device)
         acc = torch.zeros(n_rays, device=o.device)
     else:
         pts = o[ray_idx] + t[:, None] * d[ray_idx]
         sigma, rgb = field(pts, d[ray_idx])
-        color, acc = composite(sigma, rgb, dt, ray_idx, n_rays)
+        if fused_composite:
+            from .cuda_ext import CompositeFn
+            color, acc = CompositeFn.apply(sigma, rgb, rng, dt)
+        else:
+            color, acc = composite(sigma, rgb, dt, ray_idx, n_rays)
     color = color + (1.0 - acc[:, None]) * bg
     return color, acc, {"marched": n_marched, "samples": ray_idx.numel()}

@@ -16,6 +16,8 @@ a pure-PyTorch reference and against gradcheck before it is optimized.
 | `csrc/mlp.cu` | fused no-grad density MLP for the prune pass and the occupancy update: sigma only, weights in `__constant__` memory |
 | `csrc/mlp_train.cu` | fused training MLP (density + color, fwd/bwd/weight grads): fp32 SIMT (default) and TF32 WMMA |
 | `tests/test_mlp_train.py` | fused training MLP vs autograd (both against fp64), TF32 version vs an fp64 TF32 emulation, timing |
+| `csrc/composite.cu` | per-ray sample ranges, transmittance pruning and compositing fwd/bwd, one thread per ray |
+| `tests/test_composite.py` | fused prune vs the reference (same cut on every ray), compositing vs fp64 autograd, timing |
 | `csrc/bindings.cpp` | pybind module for the kernels |
 | `tests/test_march.py` | CUDA march vs reference (bitwise), plus timing |
 | `tests/test_mlp.py` | fused density MLP vs the density net: sigma error, prune decisions, timing |
@@ -235,6 +237,48 @@ A variant that reads the weights from a padded global copy instead of shared mem
 no faster, so it was dropped. Lego 30k with TF32 trains normally: 35.10 dB in 270 s (111.2 it/s), against 35.13 dB
 in 256 s for fp32 SIMT (one seed each).
 
+**Fused prune and compositing** (`csrc/composite.cu`, `--fused_composite`). With the fused MLP, the step is
+8.42 ms of wall time but only 6.75 ms of GPU kernels. Laying the nsys kernels out on the timeline put most of
+the idle GPU time inside two phases: 0.73 ms in the backward (49 launches per step) and 0.57 ms in compositing
+(32 launches). `transmittance` and `composite` are chains of small torch ops (fp64 cumsum, `bincount`, `exp`,
+`index_add`), and their autograd backward is another chain. Each kernel runs for a few µs, so the GPU waits on
+the CPU to launch the next one. The prune pass calls `transmittance` too, and `bincount` and the boolean
+indexing behind it cost host syncs.
+
+The samples are packed by ray, so one thread per ray can walk its own samples in order:
+
+- `ray_ranges` turns the sorted `ray_idx` into each ray's [begin, end), one thread per sample at the boundaries.
+- Prune. T never grows along a ray, so the samples with T > 10⁻⁴ are a prefix of each ray. One kernel counts
+  that prefix (optical depth in fp64, as the reference does, stopping at the cut), a cumsum gives the new
+  offsets, and a second kernel copies the prefixes and writes the new ranges. The output size is the one host sync.
+- Compositing forward: w = T·(1 − e^(−σΔt)), accumulated into color and acc.
+- Compositing backward, from the forward's totals with a running prefix:
+  ∂color/∂x_i = T_{i+1}·c_i − Σ_{k>i} w_k c_k and ∂acc/∂x_i = T_{i+1} − Σ_{k>i} w_k, with x_i = σ_i Δt.
+
+`tests/test_composite.py`: on 48,872 Lego rays (1.12 M marched samples, 264,638 kept) and on a synthetic batch
+with empty rays, the fused prune makes the same cut as the reference on every ray, so the outputs are
+`torch.equal`. Compositing against fp64 autograd (max error over max |fp64 value|):
+
+| | color | acc | d sigma | d rgb |
+|---|---|---|---|---|
+| torch fp32 | 4.0e-7 | 5.4e-7 | 1.5e-7 | 7.9e-8 |
+| fused | 7.5e-7 | 1.5e-6 | 6.1e-7 | 3.4e-7 |
+
+| Lego batch | torch | fused |
+|---|---|---|
+| prune, after the density query | 0.627 ms | 0.127 ms |
+| composite fwd + bwd | 1.073 ms | 0.125 ms |
+
+| step (CUDA march + hash v1, fused MLPs, fused Adam) | wall ms/step | it/s | GPU kernel ms/step | launches: prune / composite / backward |
+|---|---|---|---|---|
+| torch prune + composite | 8.42 | 118.7 | 6.75 | 45 / 32 / 49 |
+| fused prune + composite | 6.87 | 145.5 | 6.27 | 19 / 6 / 12 |
+
+The GPU kernel time drops by 0.48 ms and the idle time by about 1 ms, from 1.67 to 0.60 ms per step.
+Lego 30k: 35.13 dB in 203 s (147.8 it/s), against 35.13 dB in 256 s without it (one seed each). The
+largest kernels are now `mlp_bwd` (0.95 ms), the prune-pass hash forward (0.93 ms), `hash_bwd` (0.75 ms),
+`mlp_wgrad` (0.64 ms), fused Adam (0.61 ms) and `mlp_fwd` (0.56 ms).
+
 ## History
 
 - The first 30k run ran out of memory at iteration ~2500. `march` materialised [rays × 1024] candidates,
@@ -248,5 +292,4 @@ in 256 s for fp32 SIMT (one seed each).
    measured here). The backward
    needs a loss scale, or bf16, for gradients that are below fp16's range.
 2. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written.
-3. Fused compositing / transmittance kernels.
-4. Comparison with tiny-cuda-nn.
+3. Comparison with tiny-cuda-nn.

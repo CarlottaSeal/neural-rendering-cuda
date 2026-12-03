@@ -17,7 +17,7 @@ def ext():
     if _ext is None:
         _ext = load(
             name="ingp_cuda",
-            sources=[os.path.join(_SRC, f) for f in ("bindings.cpp", "hash_encoding.cu", "march.cu", "mlp.cu", "mlp_train.cu")],
+            sources=[os.path.join(_SRC, f) for f in ("bindings.cpp", "hash_encoding.cu", "march.cu", "mlp.cu", "mlp_train.cu", "composite.cu")],
             extra_cuda_cflags=["-O3", "-lineinfo", "--use_fast_math"],
             verbose=False,
         )
@@ -59,3 +59,23 @@ class FusedMLPFn(torch.autograd.Function):
         g_rgb = torch.zeros_like(rgb) if g_rgb is None else g_rgb.contiguous()
         g_enc, *dws = ext().mlp_bwd(enc, act, rgb, g_sigma, g_rgb, ws, ctx.version)
         return (g_enc, None, None, *dws)
+
+
+class CompositeFn(torch.autograd.Function):
+    """render.composite with per-ray [begin, end) ranges (ext().ray_ranges) instead of ray_idx."""
+
+    @staticmethod
+    def forward(ctx, sigma, rgb, rng, dt):
+        sigma, rgb = sigma.contiguous(), rgb.contiguous()
+        color, acc = ext().composite_fwd(sigma, rgb, rng, dt)
+        ctx.save_for_backward(sigma, rgb, rng, color, acc)
+        ctx.dt = dt
+        return color, acc
+
+    @staticmethod
+    def backward(ctx, g_color, g_acc):
+        sigma, rgb, rng, color, acc = ctx.saved_tensors
+        g_color = torch.zeros_like(color) if g_color is None else g_color.contiguous()
+        g_acc = torch.zeros_like(acc) if g_acc is None else g_acc.contiguous()
+        g_sigma, g_rgb = ext().composite_bwd(g_color, g_acc, sigma, rgb, rng, color, acc, ctx.dt)
+        return g_sigma, g_rgb, None, None
