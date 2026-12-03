@@ -20,7 +20,9 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
 
 ## Project 2 — Instant-NGP from scratch (weeks 5–9) · `p2-ingp/`
 
-- Status: PyTorch reference done (Lego 35.04 dB, 6.7 it/s steady state, tests + gradcheck); CUDA hash encoding v0
+- Status: **done**, all three targets met (summary, measurements and lessons in `p2-ingp/README.md`). Lego 35.13 dB
+  with 30k iterations in 203 s (fp32 default, 21.6× the reference per step) or 35.03 dB in 174 s with the opt-in fp16
+  MLP (25.1×); every kernel within 0.6–1.8× of tiny-cuda-nn by GPU kernel time. Log: PyTorch reference done (Lego 35.04 dB, 6.7 it/s steady state, tests + gradcheck); CUDA hash encoding v0
   and CUDA march v0 (bitwise equal to the reference) done: Lego 35.00 dB, 30k iterations in 596 s (50.4 it/s),
   so the < 20 min target is met. Hash encoding v1 (coalesced, paired loads, vector atomics): 35.06 dB in 440 s
   (68.1 it/s). Fused no-grad density MLP + Adam(fused=True): 35.04 dB in 340 s (88.2 it/s). Fused training
@@ -31,8 +33,8 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   35.13 dB in 203 s (147.8 it/s). tiny-cuda-nn comparison (GPU kernel time): hash grid and MLPs within 0.6–1.8× of
   tcnn; the one large gap is the MLP fwd/bwd kernels (1.51 ms vs tcnn's fp16 0.45 ms). fp16 WMMA MLP with per-tile
   power-of-two gradient scaling (`--mlp_version 2`): fwd/bwd 1.51 → 0.72 ms, step 6.90 → 5.92 ms, Lego 35.03 / 35.01 dB
-  in 174 / 176 s (seeds 0/1), 0.07–0.10 dB under fp32 on both seeds; fp32 stays the default. Next: fusing the hash
-  forward into the prune pass
+  in 174 / 176 s (seeds 0/1), 0.07–0.10 dB under fp32 on both seeds; fp32 stays the default. Open items: fusing the hash
+  forward into the prune pass; finding where fp16 loses its 0.1 dB
 - Multi-resolution hash encoding, forward and backward (backward uses atomicAdd)
 - Fused MLP with Tensor Core WMMA, 64-wide layers
 - Volume rendering, forward and backward

@@ -1,7 +1,54 @@
 # Project 2 — Instant-NGP from scratch
 
-Plan: multiresolution hash encoding, fused MLP and volume rendering as CUDA kernels. Each is checked against
-a pure-PyTorch reference and against gradcheck before it is optimized.
+An Instant-NGP NeRF trainer written twice: first in plain PyTorch as the reference, then with every hot path
+replaced by a CUDA kernel. The kernels cover the multiresolution hash encoding, ray marching against the
+occupancy grid, the fused density + color MLP (fp32 SIMT, TF32 and fp16 tensor cores) and volume rendering.
+Each kernel was first checked against the reference (bitwise where the math allows, otherwise against fp64),
+and each optimization came from a profile of the training step.
+
+## Pipeline (one training step)
+
+```
+sample rays                  ~48k rays from random train pixels, random background color
+march          (march.cu)    uniform steps of dt inside the AABB, kept if the 128^3 occupancy cell is set
+                             one thread per ray: count -> scan -> write packed (ray, t); 1.1 M samples
+prune          (composite.cu, mlp.cu, hash_encoding.cu)
+                             no-grad sigma on every sample, cut each ray once T < 1e-4; 265k samples left
+field          (hash_encoding.cu, mlp_train.cu)
+                             16-level hash grid -> density MLP -> sigma + 15 features
+                             SH4(dir) + features -> color MLP -> rgb; activations saved for the backward
+composite      (composite.cu)  one thread per ray: color = sum T_i alpha_i c_i, acc = sum T_i alpha_i
+loss + backward              MSE; composite bwd -> MLP bwd + mlp_wgrad -> hash bwd (atomics into the table)
+Adam                         torch fused Adam, 16.8 M parameters
+every 16 steps               occupancy grid update: sigma at a jittered point in every cell, running max
+```
+
+## Results
+
+Lego (NeRF-synthetic), 30k iterations, seed 0, test PSNR over all 200 test images. The per-step times are
+steady-state wall times from `profile_step.py` (48.9k rays, 1.10 M marched, 262k kept samples) on an idle GPU.
+
+| version | test PSNR | train time | it/s | ms/step | × reference |
+|---|---|---|---|---|---|
+| PyTorch reference | 35.04 dB | 4226 s | 7.1 | 148.5 | 1.0 |
+| + CUDA hash encoding v0 + CUDA march | 35.00 dB | 596 s | 50.4 | 20.3 | 7.3 |
+| + hash encoding v1 (coalesced writes, paired loads) | 35.06 dB | 440 s | 68.1 | 14.5 | 10.3 |
+| + fused no-grad density MLP, fused Adam | 35.04 dB | 340 s | 88.2 | 11.5 | 12.9 |
+| + fused training MLP (fp32 SIMT) | 35.13 dB | 256 s | 117.0 | 8.7 | 17.0 |
+| + fused prune and compositing | 35.13 dB | 203 s | 147.8 | 6.9 | 21.6 |
+| + fp16 tensor-core MLP (opt-in) | 35.03 dB | 174 s | 172.3 | 5.9 | 25.1 |
+
+- Targets from the plan: Lego > 34 dB, 30k iterations in under 20 minutes, kernels within 2–3× of tiny-cuda-nn.
+  The final default run takes 3.4 minutes. Every kernel measured against tcnn is within 0.6–1.8× of it.
+- The reference run had a game open, so its 4226 s is slow. The ×-column uses the clean 148.5 ms/step.
+- One seed per row. The CUDA backward accumulates with float atomics, so no run is bitwise reproducible. The
+  fp32 rows sit between 35.00 and 35.13 dB. The fp16 MLP was also run with a second seed, where it was
+  0.07 dB under fp32 (0.10 dB for seed 0). So it stays opt-in.
+- Peak memory drops from 7786 MiB (reference) to 5494 MiB (fp32 default) and 3545 MiB (fp16 MLP).
+
+Where the time goes now (nsys, fp16 MLP, 5.33 ms of GPU kernels per step): prune-pass hash forward 0.92 ms,
+hash backward 0.74, fused Adam 0.61, `mlp_wgrad` 0.50, `mlp_bwd` 0.49, march 0.71 (two passes), `mlp_fwd`
+0.23. GPU idle between kernels is about 0.6 ms per step.
 
 ## Layout
 
@@ -29,7 +76,31 @@ a pure-PyTorch reference and against gradcheck before it is optimized.
 
 Data: `data/nerf_synthetic/lego` (100 train, 200 test, 800×800).
 
-## Results so far
+## Reproduce
+
+```bat
+:: correctness and kernel timings
+scripts\p2_run.bat p2-ingp\tests\test_ref.py
+scripts\p2_run.bat p2-ingp\tests\test_cuda.py
+scripts\p2_run.bat p2-ingp\tests\test_march.py
+scripts\p2_run.bat p2-ingp\tests\test_mlp.py
+scripts\p2_run.bat p2-ingp\tests\test_mlp_train.py
+scripts\p2_run.bat p2-ingp\tests\test_composite.py
+scripts\p2_run.bat p2-ingp\tests\bench_tcnn.py      :: needs tiny-cuda-nn, see the top-level README
+
+:: reference, then the default CUDA configuration (add --mlp_version 2 for the fp16 MLP)
+scripts\p2_run.bat p2-ingp\train_ref.py --out outputs\p2\ref_lego
+scripts\p2_run.bat p2-ingp\train_ref.py --out outputs\p2\cuda_lego --encoding cuda --march cuda --fused_mlp --fused_adam --fused_train_mlp --fused_composite
+
+:: step breakdown from a checkpoint: wall time, then GPU time per phase
+scripts\p2_run.bat p2-ingp\profile_step.py --ckpt outputs\p2\cuda_lego\field.pt --backend cuda --march cuda --fused_mlp --fused_adam --fused_train_mlp --fused_composite
+scripts\p2_nsys.bat outputs\prof\p2 p2-ingp\profile_step.py --nvtx_only --ckpt outputs\p2\cuda_lego\field.pt --backend cuda --march cuda --fused_mlp --fused_adam --fused_train_mlp --fused_composite
+.venv\Scripts\python.exe p1-3dgs\kernel_breakdown.py outputs\prof\p2.nsys-rep
+```
+
+## Development log
+
+In the order the work was done. Each entry starts from the profile that motivated it.
 
 **Reference correctness** (`tests/test_ref.py`):
 
@@ -365,7 +436,34 @@ on their way into the color net. Neither was isolated.
   and the batch had grown to 41k rays. Candidates are now generated packed (only inside each ray's AABB
   interval) and in chunks of at most 2^23.
 
-## Next
+## Notes / lessons
 
-1. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written.
+- Benchmark on the real input distribution. Hash encoding v1 is 1.2× faster than v0 on random points and 5.6× on
+  the marched Lego points. The coherent points made v0's scattered output writes the bottleneck, and random
+  points hide that.
+- Faster math does not help a memory-bound kernel. TF32 WMMA made the MLP kernels 12 % faster and the step not at
+  all. The kernels were moving saved activations at 70 % of peak bandwidth, and on GeForce parts the TF32 rate is
+  about the fp32 rate. Halving the bytes (fp16 storage) was what helped.
+- Summing kernel times misses idle GPU time. After the fused MLP, the step was 8.4 ms of wall time and 6.75 ms of
+  kernels. The difference was launch-bound gaps between dozens of tiny torch ops in compositing and its
+  autograd backward. Only the timeline shows that, so compare wall time against the kernel sum first.
+- Exact parity is possible when the reference's float order is copied. The CUDA march writes every op with an
+  explicit rounding intrinsic in the reference's order, so its output is `torch.equal` to the PyTorch march. The
+  fused prune makes the same cut as the reference on every ray.
+- A reduced-precision kernel should be compared against an fp64 emulation of its own rounding, not only against
+  fp64. TF32 and fp16 are about 1e-2 from fp64 on the sensitive gradients, but within 1e-5–4e-4 of their
+  emulations, and that is what shows the kernel is right.
+- Seed the test inputs. `lego_points` drew different points on every run, so a precision test that depends on a
+  few ReLU decisions near 0 passed or failed by chance.
+- Check precision changes on more than one seed. The fp16 MLP's 0.1 dB drop looked like seed noise on one run.
+  A second seed showed it again.
+- Comparing against a library through its Python binding measures the binding too. tcnn's torch binding
+  transposes its encoding in and out of its own layout, which cost 1.8 ms of the 7.7 ms hash fwd+bwd. The fair
+  comparison is kernel to kernel.
+- Building tiny-cuda-nn against torch 2.14 needs C++20 for the binding's host code and C++17 for tcnn's `.cu`
+  files, plus `/bigobj`.
+
+## Open items
+
+1. Fuse the hash forward into the prune pass so the [1.1 M, 32] encoding is never written (0.92 ms per step now).
 2. Find where the fp16 MLP loses its 0.1 dB: keep the encoding input or the density features in fp32 and retrain.
