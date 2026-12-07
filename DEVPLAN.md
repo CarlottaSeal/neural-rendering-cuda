@@ -43,6 +43,17 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
 
 ## Project 3 — Differentiable rasterizer (weeks 10–11) · `p3-diffrast/`
 
+- Status: **done** (details in `p3-diffrast/README.md`). The PyTorch reference passes gradcheck in fp64, and the
+  CUDA fwd/bwd match fp64 within fp32 rounding. v1 (16×16 tile culling with ballot compaction, plus warp-reduced
+  atomics) does 5120 faces × 24 views fwd+bwd in 0.66 ms at 64² and 1.13 ms at 128² (v0: 2.73 / 6.97 ms). Noisy-sphere
+  fit: held-out IoU 0.751 → 0.991, vertex RMSE 0.087 → 0.008, 7.2 s; without the Laplacian the mesh ends worse than it
+  started. Sphere → cube: IoU 0.987, but the flat faces stay rippled (silhouettes do not see them). Adding a head-lit
+  shading loss through the color path (shade 100, γ 1e-3) brings the cube to IoU 0.996 and Chamfer 1.1× the sampling
+  floor (from 6.2×). Per-face albedo fitted jointly with the shape (3D color checker target, from a gray sphere):
+  held-out PSNR 15.5 → 29.3 dB, median per-face albedo error 0.014; about half the RMSE tail is faces sliding
+  tangentially. Edge gradients (hard raster + analytic silhouette antialiasing with a face walk across sub-pixel
+  faces) match an fp64 reference; equivalent to SoftRas on the noisy sphere, about 3× worse Chamfer on the cube.
+  UV textures and PBR were not done
 - Soft rasterization (sigmoid coverage + softmax depth weighting), forward and backward in CUDA
 - Demo: recover a sphere mesh from noisy vertices using multi-view silhouettes/images plus a Laplacian regularizer
 - Optional: nvdiffrast-style edge gradients, texture optimization, PBR
