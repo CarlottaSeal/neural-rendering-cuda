@@ -125,3 +125,19 @@ def face_colors_from_texture(uv, tex):
     col = (p[..., 0] * W).long().clamp(0, W - 1)
     row = ((1 - p[..., 1]) * H).long().clamp(0, H - 1)
     return tex[row, col].mean(1)
+
+
+def subdivide(verts, faces):
+    """Split each face into 4 at its edge midpoints (no smoothing), the same way icosphere() does: the children of
+    face i are faces 4i..4i+3, so per-face data carries over with repeat_interleave(4)."""
+    F, V = faces.shape[0], verts.shape[0]
+    e = torch.stack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], 1)  # [F, 3, 2]
+    key = e.min(-1).values * V + e.max(-1).values
+    uniq, inv = torch.unique(key.flatten(), return_inverse=True)
+    mid = V + inv.view(F, 3)  # ab, bc, ca
+    a, b, c = faces.unbind(1)
+    ab, bc, ca = mid.unbind(1)
+    nf = torch.stack([torch.stack([a, ab, ca], 1), torch.stack([b, bc, ab], 1), torch.stack([c, ca, bc], 1),
+                      torch.stack([ab, bc, ca], 1)], 1).view(-1, 3)
+    i, j = uniq // V, uniq % V
+    return torch.cat([verts, (verts[i] + verts[j]) / 2]), nf

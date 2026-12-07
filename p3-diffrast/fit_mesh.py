@@ -24,7 +24,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from softras import cuda, hard  # noqa: E402
 from softras.mesh import (chamfer, face_colors_from_texture, icosphere, laplacian_loss, load_obj, look_at_cameras,  # noqa: E402
-                          neighbors, normalize, project, sample_surface)
+                          neighbors, normalize, project, sample_surface, subdivide)
 
 
 def render(verts, faces, cams, size, sigma, gamma=1e-4, colors=None):
@@ -97,6 +97,9 @@ def main():
     ap.add_argument("--noise", type=float, default=0.05, help="per-coordinate vertex noise std (task noisy)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fig", type=int, default=128, help="resolution of the saved images")
+    ap.add_argument("--stages", type=int, default=1, help="coarse to fine: subdivide (1 face -> 4) between stages, --iters each")
+    ap.add_argument("--lap_scale", type=float, default=1.0, help="Laplacian weight multiplier per stage")
+    ap.add_argument("--alb_smooth", type=float, default=0.0, help="weight of the L1 albedo difference across edges")
     ap.add_argument("--raster", choices=["soft", "hard"], default="soft",
                     help="hard: hard rasterizer + analytic antialiasing (edge gradients), silhouettes only")
     a = ap.parse_args()
@@ -129,6 +132,7 @@ def main():
     tnbr = hard.edge_neighbors(tfaces).int()
     if a.raster == "hard":
         assert a.shade == 0 and not a.albedo, "the hard path fits silhouettes only"
+    assert a.stages == 1 or a.task == "spot", "coarse to fine is for --task spot: the other targets share the fitted faces"
 
     def silhouette(v, f, cams, nb):
         if a.raster == "hard":
@@ -143,38 +147,60 @@ def main():
         img_t = headlit(target, tfaces, train, a.size, a.sigma, a.gamma, alb_t)[..., :3]
         hard_t = (render(target, tfaces, held, 128, 1e-6)[..., 3] > 0.5).float()
 
-    disp = torch.zeros_like(init, requires_grad=True)
-    params = [{"params": [disp], "lr": a.lr}]
     seen = None
+    alb_logit = None
     if a.albedo:
-        alb_logit = torch.zeros(faces.shape[0], 3, device="cuda", requires_grad=True)  # sigmoid(0) = 0.5 gray
-        params.append({"params": [alb_logit], "lr": a.albedo_lr})
+        alb_logit = torch.zeros(faces.shape[0], 3, device="cuda")  # sigmoid(0) = 0.5 gray
         if a.task == "cube":
             # faces some training view lights: the only ones whose albedo the images constrain
             probe = torch.ones(faces.shape[0], 3, device="cuda", requires_grad=True)
             headlit(target, faces, train, a.size, a.sigma, a.gamma, probe)[..., :3].sum().backward()
             seen = probe.grad.abs().sum(1) > 1e-3 * probe.grad.abs().sum(1).max()
-    albedo = lambda: torch.sigmoid(alb_logit) if a.albedo else None  # noqa: E731
-    opt = torch.optim.Adam(params)
+
+    # coarse to fine: after each stage but the first, split every face in 4 and keep fitting from there
+    faces0, verts = faces, init
     log = []
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    for it in range(1, a.iters + 1):
-        v = init + disp
-        if a.shade > 0:
-            out = headlit(v, faces, train, a.size, a.sigma, a.gamma, albedo())
-            sil, l_img = out[..., 3], (out[..., :3] - img_t).pow(2).mean()
-        else:
-            sil, l_img = silhouette(v, faces, train, nbr), torch.zeros((), device="cuda")
-        l_iou = (1 - iou(sil, sil_t)).mean()
-        l_lap = laplacian_loss(v, lap)
-        loss = l_iou + a.shade * l_img + a.lap * l_lap
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
-        if it % 100 == 0 or it == 1:
-            log.append({"iter": it, "iou_loss": l_iou.item(), "img": l_img.item(), "lap": l_lap.item()})
-            print(json.dumps(log[-1]), flush=True)
+    for stage in range(a.stages):
+        if stage > 0:
+            verts, faces = subdivide(verts, faces)
+            lap, nbr = neighbors(faces, verts.shape[0]), hard.edge_neighbors(faces).int()
+            if alb_logit is not None:
+                alb_logit = alb_logit.repeat_interleave(4, 0)
+        lam = a.lap * a.lap_scale ** stage
+        nb = nbr.long()
+        edge_pairs = torch.stack([torch.arange(faces.shape[0], device="cuda").repeat_interleave(3), nb.flatten()], 1)
+        edge_pairs = edge_pairs[edge_pairs[:, 1] >= 0]
+        disp = torch.zeros_like(verts, requires_grad=True)
+        params = [{"params": [disp], "lr": a.lr}]
+        if alb_logit is not None:
+            alb_logit = alb_logit.detach().requires_grad_()
+            params.append({"params": [alb_logit], "lr": a.albedo_lr})
+        albedo = lambda: torch.sigmoid(alb_logit) if a.albedo else None  # noqa: E731
+        opt = torch.optim.Adam(params)
+        for it in range(1, a.iters + 1):
+            v = verts + disp
+            if a.shade > 0:
+                out = headlit(v, faces, train, a.size, a.sigma, a.gamma, albedo())
+                sil, l_img = out[..., 3], (out[..., :3] - img_t).pow(2).mean()
+            else:
+                sil, l_img = silhouette(v, faces, train, nbr), torch.zeros((), device="cuda")
+            l_iou = (1 - iou(sil, sil_t)).mean()
+            l_lap = laplacian_loss(v, lap)
+            l_alb = torch.zeros((), device="cuda")
+            if a.albedo and a.alb_smooth > 0:
+                alb_v = albedo()
+                l_alb = (alb_v[edge_pairs[:, 0]] - alb_v[edge_pairs[:, 1]]).abs().mean()
+            loss = l_iou + a.shade * l_img + lam * l_lap + a.alb_smooth * l_alb
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            if it % 100 == 0 or it == 1:
+                log.append({"stage": stage, "iter": it, "faces": faces.shape[0], "iou_loss": l_iou.item(),
+                            "img": l_img.item(), "lap": l_lap.item()})
+                print(json.dumps(log[-1]), flush=True)
+        verts = (verts + disp).detach()
     torch.cuda.synchronize()
     t_fit = time.perf_counter() - t0
 
@@ -199,11 +225,11 @@ def main():
                     m["albedo_median_abs_seen"] = (alb - alb_t).abs().mean(1)[seen].median().item()
             return m
 
-    v = (init + disp).detach()
-    gray = torch.full((faces.shape[0], 3), 0.5, device="cuda") if a.albedo else None
+    v = verts
+    gray = torch.full((faces0.shape[0], 3), 0.5, device="cuda") if a.albedo else None
     alb = albedo().detach() if a.albedo else None
-    res = {"args": vars(a), "fit_s": t_fit, "ms_per_iter": t_fit / a.iters * 1e3, "faces": faces.shape[0],
-           "target_faces": tfaces.shape[0], "init": metrics(init, faces, gray), "final": metrics(v, faces, alb),
+    res = {"args": vars(a), "fit_s": t_fit, "ms_per_iter": t_fit / (a.iters * a.stages) * 1e3, "faces": faces.shape[0],
+           "target_faces": tfaces.shape[0], "init": metrics(init, faces0, gray), "final": metrics(v, faces, alb),
            "target": metrics(target, tfaces, alb_t), "log": log}
     if seen is not None:
         res["seen_faces"] = int(seen.sum())
@@ -214,9 +240,9 @@ def main():
     show = tuple(x[::a.views // 4] for x in look_at_cameras(a.views, elevs[0]))  # 4 of the training views
     with torch.no_grad():
         sil = lambda x, f: render(x, f, show, a.fig, 1e-6)[..., 3:].expand(-1, -1, -1, 3)  # noqa: E731
-        save_grid(os.path.join(a.out, "silhouettes.png"), [sil(target, tfaces), sil(init, faces), sil(v, faces)])
+        save_grid(os.path.join(a.out, "silhouettes.png"), [sil(target, tfaces), sil(init, faces0), sil(v, faces)])
         save_grid(os.path.join(a.out, "shaded.png"),
-                  [shaded(target, tfaces, show, a.fig, alb_t)[..., :3], shaded(init, faces, show, a.fig, gray)[..., :3],
+                  [shaded(target, tfaces, show, a.fig, alb_t)[..., :3], shaded(init, faces0, show, a.fig, gray)[..., :3],
                    shaded(v, faces, show, a.fig, alb)[..., :3]])
         if a.albedo or a.task == "spot":  # views the fit never saw from: below and above the training rings
             hv = tuple(x[::4] for x in held)

@@ -283,9 +283,41 @@ path here.
 | Chamfer | 4.8e-4 | 2.0e-4 | 1.0e-4 | 1.2e-4 |
 
 At λ 500 the finer mesh tangles; its faces fold over each other on the neck and back. A stronger Laplacian helps,
-but none of these weights reaches the 5120-face result (6.7e-5), and each fit takes 39 s. The usual fix is
-coarse-to-fine: fit the coarse mesh, subdivide, continue. That is not implemented. On the 5120-face mesh, λ 200
-and λ 500 with 6000 iterations both land at 6.6e-5. That is the plateau for this setup.
+but none of these weights reaches the 5120-face result (6.7e-5), and each fit takes 39 s. On the 5120-face mesh,
+λ 200 and λ 500 with 6000 iterations both land at 6.6e-5, which is the plateau at that resolution.
+
+**Coarse to fine (`--stages 2 --alb_smooth 0.1`).** The fix is to fit the 5120-face mesh first, then split every
+face into 4 at its edge midpoints (20480 faces, the same order `icosphere` produces) and keep fitting from there.
+Each child face starts with its parent's albedo, and each stage runs 3000 iterations with a fresh Adam.
+
+The geometry improves at once: Chamfer 6.1e-5 and IoU 0.993, against 6.7e-5 / 0.991 for one stage. Scaling λ by 1,
+4 or 16 at the second stage gives 6.1e-5 / 6.1e-5 / 6.3e-5, and three stages from 1280 faces give 6.4e-5. The color
+got worse, though: PSNR 28.1 dB, against 28.6 dB for one stage. Each face now covers less than half a pixel of a
+128² training view, so a face's albedo is barely constrained, and the result is colored speckle. Training at 256²
+only brings it to 28.5 dB, at 1.7× the time.
+
+An L1 penalty on the albedo difference across each edge fixes it. L1 keeps the boundaries of the color patches
+sharp, where a squared penalty would blur them.
+
+| Spot, shading + albedo | stages | faces | albedo smoothness | held-out IoU | Chamfer | held-out PSNR | fit time |
+|---|---|---|---|---|---|---|---|
+| one stage | 1 | 5120 | 0 | 0.991 | 6.7e-5 | 28.6 dB | 16 s |
+| one stage | 1 | 5120 | 0.1 | 0.991 | 6.6e-5 | 29.9 dB | 17 s |
+| coarse to fine | 2 | 20480 | 0 | 0.993 | 6.1e-5 | 28.1 dB | 58 s |
+| coarse to fine | 2 | 20480 | 0.01 | 0.993 | 6.0e-5 | 29.5 dB | 61 s |
+| coarse to fine | 2 | 20480 | **0.1** | **0.993** | **5.9e-5** | **30.5 / 30.8 dB** (2 runs) | 61 s |
+| coarse to fine | 2 | 20480 | 1 | 0.993 | 6.2e-5 | 28.6 dB | 61 s |
+| floor | | | | 1 | 5.5e-5 | | |
+
+![Spot, coarse to fine with albedo smoothness: target, init, final](images/spot_c2f.png)
+
+![the same fit from held-out views: target (top), final (bottom)](images/spot_c2f_heldout.png)
+
+Compared with the one-stage figures above, the neck streaks are gone, the region between the legs seen from below
+is clean, and the color patches have sharper edges. The Chamfer is 1.06× the sampling floor. One light streak
+remains along the back in the top-down held-out view. The second stage costs about 15 ms per iteration, against 5.3 ms
+at 5120 faces (from the 61 s total minus the 16–17 s of a one-stage fit); the soft rasterizer's work grows with the
+face count.
 
 ## Edge gradients: hard rasterizer + analytic antialiasing (`csrc/hardras.cu`, `softras/hard.py`)
 
@@ -375,6 +407,7 @@ scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --shade 100 --gamma 1e-3 
 # data\spot\spot_triangulated.obj and data\spot\spot_texture.png exist
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_sil
+scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --stages 2 --alb_smooth 0.1 --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_c2f
 scripts\p2_run.bat p3-diffrast\tests\test_hardras.py
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task noisy --raster hard --out outputs\p3\noisy_hard
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube  --raster hard --out outputs\p3\cube_hard
@@ -402,6 +435,9 @@ plus `heldout.png` with `--albedo`.
   exactly, because both found almost no edges: 0.1% of pixels blended on a sphere that filled the frame. Asserting
   that something is blended, then counting how many outline pairs find their edge, exposed the sub-pixel faces and
   led to the walk.
+- **More unknowns need more constraint, not just more resolution.** Subdividing fixed the geometry, but per-face
+  color on sub-pixel faces turned into speckle. Doubling the training resolution barely helped; a cheap prior (L1
+  across edges) gained 2.4 dB.
 - **A per-index metric can blame the wrong thing.** The albedo RMSE looked like a fitting failure, but the images
   matched. Scoring each face at its current position showed that half of it was faces sliding, not wrong colors.
 - **What the loss cannot see, the regularizer decides.** On the cube, tuning λ only traded wrinkles for rounded
@@ -412,7 +448,6 @@ plus `heldout.png` with `--albedo`.
 - Edge gradients for interior color edges. The hard path antialiases silhouette edges only, so it is used for
   silhouette fitting, not for the shading or albedo fits
 - Why the hard path fits the cube 3× worse than the soft path
-- Coarse-to-fine fitting (fit, subdivide, continue), which the 20480-face Spot fit needs
 - UV-mapped textures and PBR materials. The texture here is one albedo per face, under Lambert shading
 - Keeping faces from sliding tangentially (for example, a term tying each vertex to its own normal direction), which
   is what the per-face albedo error is mostly made of
