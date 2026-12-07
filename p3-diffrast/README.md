@@ -319,6 +319,35 @@ remains along the back in the top-down held-out view. The second stage costs abo
 at 5120 faces (from the 61 s total minus the 16–17 s of a one-stage fit); the soft rasterizer's work grows with the
 face count.
 
+**The streak on the back (`diagnose_streak.py`).** `fit_mesh.py` saves the fitted mesh (`mesh.pt`). Rendering it
+from the held-out view where the streak shows separates geometry from color:
+
+![streak diagnosis](images/spot_streak_diagnosis.png)
+
+*Top: target, fit, fit geometry with a gray albedo. Bottom: target albedo unlit, fit albedo unlit, and each face's
+sliver measure (longest edge² / area, 1 for an equilateral triangle; blue 1 to red 30).*
+
+The streak is both. The geometry has thin creases on the back of the head and neck (top right), and the albedo
+breaks the black patch on the back of the neck into fragments with a light band through it (bottom middle). Both sit
+where the faces are slivers (bottom right). 1014 of the 20480 faces have a sliver measure above 10. The fit's
+median is 2.4 and its 99th percentile 22.7, against 1.7 and 3.6 for Spot's own mesh. The neck is where the sphere
+was stretched the most. Its faces were pulled into strips that cover almost no pixels, so the images barely
+constrain their color, and the albedo smoothness pulls them toward the white around them.
+
+The uniform Laplacian keeps the surface smooth but says nothing about triangle shape. A penalty on the variance of
+the edge lengths (`--edge`) does not fix it:
+
+| edge-length weight | 0 | 0.01 | 0.1 | 1 |
+|---|---|---|---|---|
+| Chamfer | 6.1e-5 | 6.2e-5 | 6.6e-5 | 1.0e-4 |
+| held-out PSNR | 30.8 dB | 30.5 dB | 30.4 dB | 29.0 dB |
+| faces with sliver measure > 10 | 1014 | | 1363 | 534 |
+
+At 0.1 it does not even reduce the slivers. At 1 it halves them but costs 1.8 dB, because a cow needs short edges on
+its legs and long ones on its body, and a global edge-length penalty fights the shape. The fix that matches the
+cause is remeshing during the fit (collapsing and splitting edges so that triangles stay well shaped, as in
+continuous remeshing), which is not implemented.
+
 ## Edge gradients: hard rasterizer + analytic antialiasing (`csrc/hardras.cu`, `softras/hard.py`)
 
 This is the other way to get vertex gradients, the one nvdiffrast takes. Rasterize hard, then antialias the
@@ -387,10 +416,42 @@ resolutions, with lumpier faces and dented corners:
 ![sphere to cube with edge gradients: target, init, final](images/cube_hard.png)
 
 It is not a tuning or convergence issue as far as tried. λ 50 / 500 / 5000 gave 2.2e-3 / 2.0e-3 / 2.3e-3, 6000
-iterations gave 2.0e-3, and lr 3e-3 gave 1.8e-3. The structural difference: the hard path gives a gradient only to
-the vertices of silhouette edges, exactly at the outline. The soft path gives it to every face within about a pixel
-of the outline, front- or back-facing, so more of the mesh moves together each step. Whether that is what costs the
-hard path on the cube has not been tested.
+iterations gave 2.0e-3, and lr 3e-3 gave 1.8e-3.
+
+**Why: the gradient is unstable, not too narrow.** σ sets how soft the soft rasterizer is. As σ → 0 it becomes a hard
+rasterizer, so sweeping σ on the cube (silhouettes only, λ 500) puts the hard path on a curve:
+
+| | σ 1e-6 | 3e-6 | 1e-5 | 3e-5 | **1e-4** | 3e-4 | 1e-3 | hard + AA |
+|---|---|---|---|---|---|---|---|---|
+| cube Chamfer | 2.5e-3 | 2.5e-3 | 2.3e-3 | 1.4e-3 | **7.2e-4** | 1.1e-3 | 1.4e-3 | 2.0e-3 |
+| gradient participation, start | 1907 | | 1227 | 1015 | 1583 | 1557 | 1757 | 1161 |
+| gradient stability, start | 0.03 | | 0.35 | 0.68 | 0.86 | 0.87 | 0.91 | 0.64 |
+| gradient stability, near the end | 0.62 | | 0.81 | 0.84 | 0.92 | 0.93 | 0.93 | 0.71 |
+
+(`diagnose_support.py`.) Participation is (Σ|g_v|)² / Σ|g_v|², the number of the 2562 vertices the gradient is
+effectively spread over. Stability is the cosine between the gradient at the current vertices and at the vertices
+moved by a random 0.1 pixel, averaged over 8 draws. It is measured at the start (the sphere) and near the end (the
+cube plus 0.005 noise).
+
+My first guess, that the hard path reaches too few vertices, does not hold. Its participation (1161) is inside the
+soft range (1015–1907), and σ 1e-6 spreads its gradient the widest of all while fitting the worst.
+
+Stability does track the small-σ side. Moving the vertices by a tenth of a pixel turns the σ 1e-6 gradient almost
+orthogonal (cosine 0.03), because which faces fall inside the cutoff and which pixel pairs blend changes
+discontinuously. Adam is then following noise. The hard path's stability (0.64 / 0.71) sits between σ 1e-5 and 3e-5,
+and so does its Chamfer.
+
+The large-σ side is a different effect. The gradient is stable there, but a blurred silhouette weakens the image
+term against the Laplacian. Lowering λ to 50 recovers part of it (σ 1e-3: 1.4e-3 → 1.0e-3; σ 3e-4: 1.1e-3 →
+8.2e-4), and lowering it further to 5 wrinkles the faces (1.6e-3). Neither reaches σ 1e-4 (7.2e-4), so a blurred
+silhouette also places the corners less precisely; that part is not isolated. σ 1e-4 is the balance point between a
+noisy gradient and a blurred objective.
+
+**It does not explain Spot.** On Spot (silhouettes only, 128²) the hard path wins: 1.16e-4 and 9.9e-5 in two runs,
+against the soft path's best of 1.8e-4 at σ 1e-4 (σ 1e-5 / 3e-5 / 3e-4 / 1e-3 give 4.4e-4 / 4.9e-4 / 2.3e-4 / 4.2e-4).
+My first guess there, that σ 1e-4 is too blurry at 128², is refuted: smaller σ is worse. A plausible reading is
+that Spot's thin legs and horns reward an exact outline more than a smooth gradient, while the cube has no thin parts
+and rewards stability. That has not been tested.
 
 ## Reproduce
 
@@ -408,7 +469,10 @@ scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --shade 100 --gamma 1e-3 
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_sil
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --stages 2 --alb_smooth 0.1 --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_c2f
+scripts\p2_run.bat p3-diffrast\diagnose_streak.py     # after the spot_c2f fit above
 scripts\p2_run.bat p3-diffrast\tests\test_hardras.py
+scripts\p2_run.bat p3-diffrast\diagnose_support.py
+scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --sigma 1e-6 --out outputs\p3\cube_sigma1e-6   # and the other sigmas
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task noisy --raster hard --out outputs\p3\noisy_hard
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube  --raster hard --out outputs\p3\cube_hard
 ```
@@ -438,6 +502,9 @@ plus `heldout.png` with `--albedo`.
 - **More unknowns need more constraint, not just more resolution.** Subdividing fixed the geometry, but per-face
   color on sub-pixel faces turned into speckle. Doubling the training resolution barely helped; a cheap prior (L1
   across edges) gained 2.4 dB.
+- **Measure the mechanism, not just the outcome.** "The hard gradient reaches fewer vertices" sounded right and was
+  wrong: participation did not track the results. A 0.1-pixel perturbation test showed what did, how stable the
+  gradient direction is. A σ sweep on Spot then refuted the next guess, that σ 1e-4 is too blurry at 128².
 - **A per-index metric can blame the wrong thing.** The albedo RMSE looked like a fitting failure, but the images
   matched. Scoring each face at its current position showed that half of it was faces sliding, not wrong colors.
 - **What the loss cannot see, the regularizer decides.** On the cube, tuning λ only traded wrinkles for rounded
@@ -447,7 +514,9 @@ plus `heldout.png` with `--albedo`.
 
 - Edge gradients for interior color edges. The hard path antialiases silhouette edges only, so it is used for
   silhouette fitting, not for the shading or albedo fits
-- Why the hard path fits the cube 3× worse than the soft path
+- Why the hard path beats the soft path on Spot (the gradient-stability analysis explains the cube, not Spot)
+- Remeshing during the fit, to keep the stretched neck from turning into slivers (the cause of the streak on Spot's
+  back)
 - UV-mapped textures and PBR materials. The texture here is one albedo per face, under Lambert shading
 - Keeping faces from sliding tangentially (for example, a term tying each vertex to its own normal direction), which
   is what the per-face albedo error is mostly made of

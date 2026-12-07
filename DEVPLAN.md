@@ -55,7 +55,10 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   faces) match an fp64 reference; equivalent to SoftRas on the noisy sphere, about 3× worse Chamfer on the cube.
   Real mesh: Spot (5856-face textured cow) fitted from a sphere with shading + per-face albedo, held-out IoU 0.991,
   Chamfer 1.2× the sampling floor, PSNR 28.6 dB. Coarse to fine (5120 → 20480 faces) + L1 albedo smoothness across
-  edges: IoU 0.993, Chamfer 1.06× the floor, PSNR 30.5–30.8 dB, 61 s; fitting 20480 faces directly tangles. UV textures and
+  edges: IoU 0.993, Chamfer 1.06× the floor, PSNR 30.5–30.8 dB, 61 s; fitting 20480 faces directly tangles.
+  Diagnosed: the hard path loses on the cube because its gradient direction is unstable under sub-pixel moves
+  (σ sweep + perturbation test; it does not explain Spot, where hard wins); the streak on Spot's back is sliver
+  faces on the stretched neck (an edge-length penalty does not fix it; remeshing would). UV textures and
   PBR were not done
 - Soft rasterization (sigmoid coverage + softmax depth weighting), forward and backward in CUDA
 - Demo: recover a sphere mesh from noisy vertices using multi-view silhouettes/images plus a Laplacian regularizer

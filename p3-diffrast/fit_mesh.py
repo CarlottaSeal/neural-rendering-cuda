@@ -100,6 +100,7 @@ def main():
     ap.add_argument("--stages", type=int, default=1, help="coarse to fine: subdivide (1 face -> 4) between stages, --iters each")
     ap.add_argument("--lap_scale", type=float, default=1.0, help="Laplacian weight multiplier per stage")
     ap.add_argument("--alb_smooth", type=float, default=0.0, help="weight of the L1 albedo difference across edges")
+    ap.add_argument("--edge", type=float, default=0.0, help="weight of the edge-length variance (over mean squared)")
     ap.add_argument("--raster", choices=["soft", "hard"], default="soft",
                     help="hard: hard rasterizer + analytic antialiasing (edge gradients), silhouettes only")
     a = ap.parse_args()
@@ -172,6 +173,7 @@ def main():
         nb = nbr.long()
         edge_pairs = torch.stack([torch.arange(faces.shape[0], device="cuda").repeat_interleave(3), nb.flatten()], 1)
         edge_pairs = edge_pairs[edge_pairs[:, 1] >= 0]
+        ev = torch.unique(torch.cat([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]).sort(1).values, dim=0)
         disp = torch.zeros_like(verts, requires_grad=True)
         params = [{"params": [disp], "lr": a.lr}]
         if alb_logit is not None:
@@ -192,7 +194,11 @@ def main():
             if a.albedo and a.alb_smooth > 0:
                 alb_v = albedo()
                 l_alb = (alb_v[edge_pairs[:, 0]] - alb_v[edge_pairs[:, 1]]).abs().mean()
-            loss = l_iou + a.shade * l_img + lam * l_lap + a.alb_smooth * l_alb
+            l_edge = torch.zeros((), device="cuda")
+            if a.edge > 0:
+                el = (v[ev[:, 0]] - v[ev[:, 1]]).norm(dim=1)
+                l_edge = el.var() / el.mean() ** 2
+            loss = l_iou + a.shade * l_img + lam * l_lap + a.alb_smooth * l_alb + a.edge * l_edge
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -236,6 +242,8 @@ def main():
     print(json.dumps({k: res[k] for k in ("fit_s", "ms_per_iter", "init", "final", "target")}))
     with open(os.path.join(a.out, "result.json"), "w") as f:
         json.dump(res, f, indent=1)
+    torch.save({"verts": v.cpu(), "faces": faces.cpu(), "albedo": alb.cpu() if alb is not None else None},
+               os.path.join(a.out, "mesh.pt"))
 
     show = tuple(x[::a.views // 4] for x in look_at_cameras(a.views, elevs[0]))  # 4 of the training views
     with torch.no_grad():
