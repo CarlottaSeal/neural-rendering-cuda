@@ -53,7 +53,9 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   held-out PSNR 15.5 → 29.3 dB, median per-face albedo error 0.014; about half the RMSE tail is faces sliding
   tangentially. Edge gradients (hard raster + analytic silhouette antialiasing with a face walk across sub-pixel
   faces) match an fp64 reference; equivalent to SoftRas on the noisy sphere, about 3× worse Chamfer on the cube.
-  UV textures and PBR were not done
+  Real mesh: Spot (5856-face textured cow) fitted from a sphere with shading + per-face albedo, held-out IoU 0.991,
+  Chamfer 1.2× the sampling floor, PSNR 28.6 dB; a 20480-face fit tangles without coarse-to-fine. UV textures and
+  PBR were not done
 - Soft rasterization (sigmoid coverage + softmax depth weighting), forward and backward in CUDA
 - Demo: recover a sphere mesh from noisy vertices using multi-view silhouettes/images plus a Laplacian regularizer
 - Optional: nvdiffrast-style edge gradients, texture optimization, PBR

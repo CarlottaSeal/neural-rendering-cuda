@@ -2,7 +2,8 @@
 
 A soft rasterizer in the style of SoftRas (Liu et al. 2019), written as a dense PyTorch reference and as CUDA
 forward and backward kernels. The demo uses it to fit mesh vertices to multi-view silhouettes, then to shading and
-a per-face albedo. A second path, a hard rasterizer with analytic antialiasing (the nvdiffrast approach to edge
+a per-face albedo, on generated shapes and on a real mesh (Spot, a textured cow). A second path, a hard
+rasterizer with analytic antialiasing (the nvdiffrast approach to edge
 gradients), is built and compared on the same fits.
 
 A hard rasterizer has no useful gradient with respect to vertex positions, because a pixel's coverage is a step
@@ -231,6 +232,61 @@ The geometry is barely affected by the extra unknowns: Chamfer is 1.8e-4 against
 fitting costs 4.2 ms per iteration at both 64² and 128². At this size the step is bound by the PyTorch ops around
 the kernels, not by rasterization.
 
+## A real mesh: Spot (`--task spot`)
+
+The sphere and cube targets are generated from the same icosphere, which makes them convenient to measure but not
+much to look at. Spot is Keenan Crane's cow: 2930 vertices, 5856 faces, manifold and genus 0, released into the
+public domain with a texture. It is a real target with a different tessellation from the mesh being fitted. That
+mesh is still the 5120-face icosphere, so there is no vertex correspondence and only the image and Chamfer metrics
+apply. The target's per-face albedo is the mean texture color over 7 points of each face. Spot is scaled so its
+farthest vertex is at 0.6.
+
+Training uses 48 views, rings of 24 at 0° and 45° elevation, at 128². Held-out views are the same as before (−20°
+and 60°). Settings: shade 100, γ 1e-3, λ 500, 3000 iterations, and per-face albedo fitted jointly.
+
+| Spot, from a sphere | held-out IoU | Chamfer | held-out PSNR | fit time |
+|---|---|---|---|---|
+| init (sphere) | 0.474 | 7.1e-2 | 15.0 dB | |
+| silhouettes only | 0.988 | 1.74e-4 | | 12.3 s |
+| silhouettes only, hard + AA | 0.988 | 1.16e-4 | | 8.6 s |
+| silhouettes + shading + albedo | 0.991 | 6.7e-5 | 28.6 dB | 15.9 s |
+| floor | 1 | 5.5e-5 | | |
+
+![Spot from a sphere: target, init, final](images/spot.png)
+
+*Rows: target, init, final; four training views at 0° elevation, rendered at 256² with a fixed light.*
+
+![Spot from held-out views: target (top), final (bottom)](images/spot_heldout.png)
+
+With the shading and albedo terms the sphere grows four legs, ears, horns and the muzzle. The Chamfer is 1.2× the
+sampling floor, and the color patches land in the right places. Three things are visibly wrong:
+
+- **The neck.** It is the largest deformation from the sphere, so its faces are stretched into long slivers, and
+  their per-face colors smear (the streaks on the neck in both figures).
+- **Between the legs, seen from below** (−20°, second held-out view). No training view sees this region well, and
+  it is the messiest part of the result.
+- **Fine color.** One color per face on 5120 faces blurs small patches; the eyes are a few faces each.
+
+Silhouettes alone recover the outline about as well (IoU 0.988), but not what the outline does not show:
+
+![Spot from silhouettes only: target, init, final](images/spot_silhouette_only.png)
+
+The muzzle and the concave regions of the face stay flat, and the Chamfer is 2.6× higher than with shading. The
+hard + AA path, silhouettes only, lands between the two (1.16e-4). Unlike on the cube, it does better than the soft
+path here.
+
+**Finer mesh.** A 20480-face icosphere (subdivision 5) did worse, not better:
+
+| subdivision 5, λ | 500 | 2000 | 8000 | 32000 |
+|---|---|---|---|---|
+| held-out IoU | 0.958 | 0.977 | 0.984 | 0.983 |
+| Chamfer | 4.8e-4 | 2.0e-4 | 1.0e-4 | 1.2e-4 |
+
+At λ 500 the finer mesh tangles; its faces fold over each other on the neck and back. A stronger Laplacian helps,
+but none of these weights reaches the 5120-face result (6.7e-5), and each fit takes 39 s. The usual fix is
+coarse-to-fine: fit the coarse mesh, subdivide, continue. That is not implemented. On the 5120-face mesh, λ 200
+and λ 500 with 6000 iterations both land at 6.6e-5. That is the plateau for this setup.
+
 ## Edge gradients: hard rasterizer + analytic antialiasing (`csrc/hardras.cu`, `softras/hard.py`)
 
 This is the other way to get vertex gradients, the one nvdiffrast takes. Rasterize hard, then antialias the
@@ -315,6 +371,10 @@ scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube  --out outputs\p3\cube
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task noisy --lap 0 --out outputs\p3\noisy_lap0
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --shade 100 --gamma 1e-3 --out outputs\p3\cube_shade
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --shade 100 --gamma 1e-3 --albedo --out outputs\p3\cube_albedo
+# Spot: https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/spot.zip, unzipped so that
+# data\spot\spot_triangulated.obj and data\spot\spot_texture.png exist
+scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot
+scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_sil
 scripts\p2_run.bat p3-diffrast\tests\test_hardras.py
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task noisy --raster hard --out outputs\p3\noisy_hard
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube  --raster hard --out outputs\p3\cube_hard
@@ -352,6 +412,7 @@ plus `heldout.png` with `--albedo`.
 - Edge gradients for interior color edges. The hard path antialiases silhouette edges only, so it is used for
   silhouette fitting, not for the shading or albedo fits
 - Why the hard path fits the cube 3× worse than the soft path
+- Coarse-to-fine fitting (fit, subdivide, continue), which the 20480-face Spot fit needs
 - UV-mapped textures and PBR materials. The texture here is one albedo per face, under Lambert shading
 - Keeping faces from sliding tangentially (for example, a term tying each vertex to its own normal direction), which
   is what the per-face albedo error is mostly made of

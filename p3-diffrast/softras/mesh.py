@@ -82,3 +82,46 @@ def sample_surface(verts, faces, n, generator=None):
     u[flip] = 1 - u[flip]
     t = v[fi]
     return t[:, 0] + u[:, :1] * (t[:, 1] - t[:, 0]) + u[:, 1:] * (t[:, 2] - t[:, 0])
+
+
+def load_obj(path, device="cuda"):
+    """Triangle OBJ -> verts [V, 3], faces [F, 3] int64, face uvs [F, 3, 2] (None if the file has no vt)."""
+    v, vt, f, ft = [], [], [], []
+    with open(path) as fh:
+        for line in fh:
+            p = line.split()
+            if not p:
+                continue
+            if p[0] == "v":
+                v.append([float(x) for x in p[1:4]])
+            elif p[0] == "vt":
+                vt.append([float(x) for x in p[1:3]])
+            elif p[0] == "f":
+                c = [x.split("/") for x in p[1:]]
+                assert len(c) == 3, "triangles only"
+                f.append([int(x[0]) - 1 for x in c])
+                if len(c[0]) > 1 and c[0][1]:
+                    ft.append([int(x[1]) - 1 for x in c])
+    verts = torch.tensor(v, device=device)
+    faces = torch.tensor(f, device=device)
+    uv = torch.tensor(vt, device=device)[torch.tensor(ft, device=device)] if ft else None
+    return verts, faces, uv
+
+
+def normalize(verts, radius=0.5):
+    """Center the bounding box at the origin and scale the farthest vertex to `radius`."""
+    v = verts - (verts.amax(0) + verts.amin(0)) / 2
+    return v * (radius / v.norm(dim=1).max())
+
+
+def face_colors_from_texture(uv, tex):
+    """Mean texture color over 7 points per face (center, toward each corner, toward each edge midpoint).
+    uv [F, 3, 2] with v up; tex [H, W, 3] float. Nearest-texel lookup."""
+    w = torch.tensor([[1, 1, 1], [4, 1, 1], [1, 4, 1], [1, 1, 4], [1, 4, 4], [4, 1, 4], [4, 4, 1]],
+                     dtype=uv.dtype, device=uv.device)
+    w = w / w.sum(1, keepdim=True)
+    p = torch.einsum("sk,fkc->fsc", w, uv)
+    H, W = tex.shape[:2]
+    col = (p[..., 0] * W).long().clamp(0, W - 1)
+    row = ((1 - p[..., 1]) * H).long().clamp(0, H - 1)
+    return tex[row, col].mean(1)
