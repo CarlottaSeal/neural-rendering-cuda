@@ -6,6 +6,10 @@ occupancy grid, the fused density + color MLP (fp32 SIMT, TF32 and fp16 tensor c
 Each kernel was first checked against the reference (bitwise where the math allows, otherwise against fp64),
 and each optimization came from a profile of the training step.
 
+<img src="images/lego.jpg" width="300">
+
+*Lego, test view 0, from the fused CUDA trainer after 30k iterations (203 s; 35.13 dB over the 200 test views).*
+
 ## Pipeline (one training step)
 
 ```

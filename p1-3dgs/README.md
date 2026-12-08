@@ -7,6 +7,10 @@ compile-time switches (`cuda_rasterizer/opt_switches.h`). With every switch off,
 
 Upstream code is under the Inria non-commercial research license (`rasterizer/LICENSE.md`).
 
+<img src="images/truck.jpg" width="540">
+
+*T&T truck, a held-out test view rendered from the model trained with all four optimizations on.*
+
 ## Pipeline (forward)
 
 ```
