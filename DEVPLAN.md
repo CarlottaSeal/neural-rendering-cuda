@@ -58,7 +58,8 @@ Pipeline: preprocess (EWA projection to 2D) → tile binning (16×16) → CUB ra
   edges: IoU 0.993, Chamfer 1.06× the floor, PSNR 30.5–30.8 dB, 61 s; fitting 20480 faces directly tangles.
   Diagnosed: the hard path loses on the cube because its gradient direction is unstable under sub-pixel moves
   (σ sweep + perturbation test; it does not explain Spot, where hard wins); the streak on Spot's back is sliver
-  faces on the stretched neck (an edge-length penalty does not fix it; remeshing would). UV textures and
+  faces on the stretched neck; an edge-length penalty does not fix it, isotropic remeshing between the stages does
+  (slivers 1014 → 137, PSNR 30.8 → 33.0 dB, Chamfer 1.04× the floor). UV textures and
   PBR were not done
 - Soft rasterization (sigmoid coverage + softmax depth weighting), forward and backward in CUDA
 - Demo: recover a sphere mesh from noisy vertices using multi-view silhouettes/images plus a Laplacian regularizer

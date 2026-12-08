@@ -24,7 +24,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from softras import cuda, hard  # noqa: E402
 from softras.mesh import (chamfer, face_colors_from_texture, icosphere, laplacian_loss, load_obj, look_at_cameras,  # noqa: E402
-                          neighbors, normalize, project, sample_surface, subdivide)
+                          nearest_face, neighbors, normalize, project, remesh, sample_surface,
+                          subdivide)
 
 
 def render(verts, faces, cams, size, sigma, gamma=1e-4, colors=None):
@@ -99,6 +100,8 @@ def main():
     ap.add_argument("--fig", type=int, default=128, help="resolution of the saved images")
     ap.add_argument("--stages", type=int, default=1, help="coarse to fine: subdivide (1 face -> 4) between stages, --iters each")
     ap.add_argument("--lap_scale", type=float, default=1.0, help="Laplacian weight multiplier per stage")
+    ap.add_argument("--refine", choices=["subdivide", "remesh"], default="subdivide",
+                    help="between stages: split each face in 4, or isotropic remeshing to 4x the faces (pymeshlab)")
     ap.add_argument("--alb_smooth", type=float, default=0.0, help="weight of the L1 albedo difference across edges")
     ap.add_argument("--edge", type=float, default=0.0, help="weight of the edge-length variance (over mean squared)")
     ap.add_argument("--raster", choices=["soft", "hard"], default="soft",
@@ -165,10 +168,16 @@ def main():
     t0 = time.perf_counter()
     for stage in range(a.stages):
         if stage > 0:
-            verts, faces = subdivide(verts, faces)
+            if a.refine == "remesh":
+                nv, nf = remesh(verts, faces, faces.shape[0] * 4)
+                if alb_logit is not None:
+                    alb_logit = alb_logit[nearest_face(verts, faces, nv, nf)]
+                verts, faces = nv, nf
+            else:
+                verts, faces = subdivide(verts, faces)
+                if alb_logit is not None:
+                    alb_logit = alb_logit.repeat_interleave(4, 0)
             lap, nbr = neighbors(faces, verts.shape[0]), hard.edge_neighbors(faces).int()
-            if alb_logit is not None:
-                alb_logit = alb_logit.repeat_interleave(4, 0)
         lam = a.lap * a.lap_scale ** stage
         nb = nbr.long()
         edge_pairs = torch.stack([torch.arange(faces.shape[0], device="cuda").repeat_interleave(3), nb.flatten()], 1)

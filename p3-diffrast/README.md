@@ -345,8 +345,34 @@ the edge lengths (`--edge`) does not fix it:
 
 At 0.1 it does not even reduce the slivers. At 1 it halves them but costs 1.8 dB, because a cow needs short edges on
 its legs and long ones on its body, and a global edge-length penalty fights the shape. The fix that matches the
-cause is remeshing during the fit (collapsing and splitting edges so that triangles stay well shaped, as in
-continuous remeshing), which is not implemented.
+cause is to change the connectivity rather than the positions.
+
+**Remeshing between the stages (`--refine remesh`).** Instead of splitting each face in 4, the coarse fit is
+remeshed isotropically to about 4× the faces. This uses MeshLab's explicit remeshing through pymeshlab (Botsch &
+Kobbelt: split long edges, collapse short ones, flip toward valence 6, relax tangentially, reproject onto the input
+surface; 10 rounds). The target edge length is chosen from the surface area. Each new face takes the albedo of the
+old face with the nearest centroid. The result stays closed (no boundary edges) and keeps its orientation, and the
+fit continues from there with everything else unchanged.
+
+| Spot, 2 stages, albedo smoothness 0.1 | faces | Chamfer | held-out PSNR | sliver > 10 | sliver 99th pct | fit time |
+|---|---|---|---|---|---|---|
+| subdivide | 20480 | 5.9e-5 – 6.1e-5 | 30.5 – 30.8 dB | 1014 | 22.7 | 61 s |
+| **remesh** | ~20950 | **5.8e-5** | **32.7 – 33.0 dB** (2 runs) | **137** | **7.8** | 56 s |
+| Spot's own mesh | 5856 | (floor 5.5e-5) | | | 3.6 | |
+
+![Spot, coarse to fine with remeshing: target, init, final](images/spot_remesh.png)
+
+![the same fit from held-out views: target (top), final (bottom)](images/spot_remesh_heldout.png)
+
+![streak diagnosis after remeshing](images/spot_remesh_diagnosis.png)
+
+*Same panels as the diagnosis above. The sliver map is almost uniformly blue, the black patch on the back of the
+neck is whole, and the light streak is gone.*
+
+PSNR gains 2.2 dB and Chamfer reaches 1.04× the sampling floor. A few thin creases remain in the gray geometry
+render, where the slivers that survive are. The remeshing runs once, on the CPU: 0.4–0.6 s for a 5120-face mesh to 20000 faces, measured
+on a sphere. Remeshing
+inside the second stage as well (continuous remeshing) would catch slivers that form during it, which is not done.
 
 ## Edge gradients: hard rasterizer + analytic antialiasing (`csrc/hardras.cu`, `softras/hard.py`)
 
@@ -470,6 +496,7 @@ scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --shade 100 --gamma 1e-3 
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_sil
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --stages 2 --alb_smooth 0.1 --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_c2f
 scripts\p2_run.bat p3-diffrast\diagnose_streak.py     # after the spot_c2f fit above
+scripts\p2_run.bat p3-diffrast\fit_mesh.py --task spot --stages 2 --refine remesh --alb_smooth 0.1 --shade 100 --gamma 1e-3 --albedo --elev 0,45 --size 128 --fig 256 --out outputs\p3\spot_remesh
 scripts\p2_run.bat p3-diffrast\tests\test_hardras.py
 scripts\p2_run.bat p3-diffrast\diagnose_support.py
 scripts\p2_run.bat p3-diffrast\fit_mesh.py --task cube --sigma 1e-6 --out outputs\p3\cube_sigma1e-6   # and the other sigmas
@@ -505,6 +532,9 @@ plus `heldout.png` with `--albedo`.
 - **Measure the mechanism, not just the outcome.** "The hard gradient reaches fewer vertices" sounded right and was
   wrong: participation did not track the results. A 0.1-pixel perturbation test showed what did, how stable the
   gradient direction is. A σ sweep on Spot then refuted the next guess, that σ 1e-4 is too blurry at 128².
+- **Fix the cause, not the symptom.** The streak came from bad connectivity, not bad positions. A loss term on the
+  positions (edge-length variance) traded fit for triangle shape. Changing the connectivity once (remeshing) fixed
+  the shape and gained 2.2 dB.
 - **A per-index metric can blame the wrong thing.** The albedo RMSE looked like a fitting failure, but the images
   matched. Scoring each face at its current position showed that half of it was faces sliding, not wrong colors.
 - **What the loss cannot see, the regularizer decides.** On the cube, tuning λ only traded wrinkles for rounded
@@ -515,8 +545,8 @@ plus `heldout.png` with `--albedo`.
 - Edge gradients for interior color edges. The hard path antialiases silhouette edges only, so it is used for
   silhouette fitting, not for the shading or albedo fits
 - Why the hard path beats the soft path on Spot (the gradient-stability analysis explains the cube, not Spot)
-- Remeshing during the fit, to keep the stretched neck from turning into slivers (the cause of the streak on Spot's
-  back)
+- Remeshing during a stage (continuous remeshing). The mesh is remeshed once between stages; slivers that form
+  inside a stage stay
 - UV-mapped textures and PBR materials. The texture here is one albedo per face, under Lambert shading
 - Keeping faces from sliding tangentially (for example, a term tying each vertex to its own normal direction), which
   is what the per-face albedo error is mostly made of

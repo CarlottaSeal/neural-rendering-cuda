@@ -141,3 +141,24 @@ def subdivide(verts, faces):
                       torch.stack([ab, bc, ca], 1)], 1).view(-1, 3)
     i, j = uniq // V, uniq % V
     return torch.cat([verts, (verts[i] + verts[j]) / 2]), nf
+
+
+def remesh(verts, faces, n_faces, iterations=10):
+    """Isotropic remeshing (MeshLab's explicit remeshing: split, collapse, flip, tangential relaxation, reprojection
+    onto the input surface) to equilateral-ish triangles, with the edge length chosen for about n_faces faces."""
+    import pymeshlab
+    v = verts[faces]
+    area = torch.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0], dim=1).norm(dim=1).sum().item() / 2
+    edge = math.sqrt(4 * area / (math.sqrt(3) * n_faces))
+    ms = pymeshlab.MeshSet()
+    ms.add_mesh(pymeshlab.Mesh(verts.detach().cpu().double().numpy(), faces.cpu().int().numpy()))
+    ms.meshing_isotropic_explicit_remeshing(iterations=iterations, targetlen=pymeshlab.PureValue(edge))
+    m = ms.current_mesh()
+    return (torch.tensor(m.vertex_matrix(), dtype=verts.dtype, device=verts.device),
+            torch.tensor(m.face_matrix(), dtype=torch.int64, device=verts.device))
+
+
+def nearest_face(src_verts, src_faces, dst_verts, dst_faces, chunk=4096):
+    """For each destination face, the source face whose centroid is nearest to its centroid."""
+    a, b = src_verts[src_faces].mean(1), dst_verts[dst_faces].mean(1)
+    return torch.cat([torch.cdist(b[i:i + chunk], a).argmin(1) for i in range(0, len(b), chunk)])
